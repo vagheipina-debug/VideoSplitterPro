@@ -1,0 +1,11 @@
+package com.videosplitter.pro.splitter
+
+import android.net.Uri
+
+data class SplitResult(
+    val success: Boolean,
+    val clipsCreated: Int,
+    val outputUris: List<Uri> = emptyList(),
+    val errorMessage: String? = null,
+    val totalTimeMs: Long = 0L
+)

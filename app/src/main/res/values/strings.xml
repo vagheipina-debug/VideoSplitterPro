@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Video Splitter Pro</string>
+    <string name="select_video">Select Video</string>
+    <string name="change_video">Change Video</string>
+    <string name="select_output_folder">Select Output Folder</string>
+    <string name="change_folder">Change Folder</string>
+    <string name="start_splitting">Start Splitting</string>
+    <string name="clip_duration">Clip Duration</string>
+    <string name="custom_seconds">Custom seconds</string>
+    <string name="part_naming_settings">Part Naming Settings</string>
+    <string name="custom_name">Custom Name</string>
+    <string name="start_number">Start Number</string>
+    <string name="digits">Digits</string>
+    <string name="include_part_label">Include word &quot;Part&quot;</string>
+    <string name="filename_preview">Filename Preview (first 5)</string>
+    <string name="please_select_video_and_folder">Please select a video and output folder</string>
+    <string name="processing_video">Processing Video</string>
+    <string name="clip_of">Clip %1$d of %2$d</string>
+    <string name="cancel">Cancel</string>
+    <string name="splitting_complete">Splitting Complete!</string>
+    <string name="something_went_wrong">Something went wrong</string>
+    <string name="clips_created">%1$d clips created</string>
+    <string name="time_taken">Time taken: %1$s</string>
+    <string name="open_output_folder">Open Output Folder</string>
+    <string name="share_clips">Share Clips</string>
+    <string name="split_another_video">Split Another Video</string>
+    <string name="notification_channel_name">Video Splitting</string>
+    <string name="notification_channel_description">Shows progress while splitting videos</string>
+    <string name="notification_title">Video Splitter Pro</string>
+</resources>
