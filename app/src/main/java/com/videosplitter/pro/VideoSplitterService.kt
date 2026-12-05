@@ -10,8 +10,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.videosplitter.pro.splitter.NamingConfig
+import com.videosplitter.pro.splitter.ExportedClip
 import com.videosplitter.pro.splitter.SplitProgress
+import com.videosplitter.pro.splitter.SplitRequest
 import com.videosplitter.pro.splitter.VideoSplitterEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,14 +31,17 @@ class VideoSplitterService : Service() {
         const val ACTION_START = "ACTION_START"
         const val ACTION_CANCEL = "ACTION_CANCEL"
 
+        const val BROADCAST_PROGRESS = "com.videosplitter.pro.SPLIT_PROGRESS"
+        const val BROADCAST_FINISHED = "com.videosplitter.pro.SPLIT_FINISHED"
+
         const val EXTRA_INPUT_URI = "input_uri"
         const val EXTRA_OUTPUT_DIR_URI = "output_dir_uri"
-        const val EXTRA_CLIP_DURATION = "clip_duration"
-        const val EXTRA_NAMING_CONFIG = "naming_config"
+        const val EXTRA_SPLIT_REQUEST = "split_request"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
+    @Volatile
     private var isCancelled = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -51,17 +55,29 @@ class VideoSplitterService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 isCancelled = false
-                val inputUri = intent.parcelableExtra<Uri>(EXTRA_INPUT_URI) ?: return START_NOT_STICKY
-                val outputDirUri = intent.parcelableExtra<Uri>(EXTRA_OUTPUT_DIR_URI) ?: return START_NOT_STICKY
-                val clipDuration = intent.getLongExtra(EXTRA_CLIP_DURATION, 60L)
-                val namingConfig = intent.serializableExtra<NamingConfig>(EXTRA_NAMING_CONFIG) ?: NamingConfig()
+                val inputUri = intent.parcelableExtra<Uri>(EXTRA_INPUT_URI) ?: run {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val outputDirUri = intent.parcelableExtra<Uri>(EXTRA_OUTPUT_DIR_URI)
+                val request = intent.serializableExtra<SplitRequest>(EXTRA_SPLIT_REQUEST) ?: SplitRequest()
 
-                startForeground(NOTIFICATION_ID, buildNotification("Starting...", 0, 0, 0))
-                startSplitting(inputUri, outputDirUri, clipDuration, namingConfig)
+                startForeground(NOTIFICATION_ID, buildNotification("Starting lossless export...", 0, 0, 0))
+                startSplitting(inputUri, outputDirUri, request)
             }
             ACTION_CANCEL -> {
                 isCancelled = true
                 job?.cancel()
+                // Notify UI immediately if cancellation originated from notification bar
+                sendBroadcast(Intent(BROADCAST_FINISHED).apply {
+                    setPackage(packageName)
+                    putExtra("success", false)
+                    putExtra("wasCancelled", true)
+                    putExtra("clipsCreated", 0)
+                    putExtra("error", "Export cancelled")
+                    putExtra("timeMs", 0L)
+                    putExtra("outputFolderDisplay", "")
+                })
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -71,40 +87,44 @@ class VideoSplitterService : Service() {
 
     private fun startSplitting(
         inputUri: Uri,
-        outputDirUri: Uri,
-        clipDurationSec: Long,
-        namingConfig: NamingConfig
+        outputDirUri: Uri?,
+        request: SplitRequest
     ) {
+        job?.cancel()
         job = serviceScope.launch {
             val engine = VideoSplitterEngine(this@VideoSplitterService)
 
             val result = engine.splitVideo(
                 inputUri = inputUri,
                 outputDirUri = outputDirUri,
-                clipDurationSec = clipDurationSec,
-                namingConfig = namingConfig,
+                request = request,
                 onProgress = { progress ->
-                    updateNotification(progress)
-                    sendBroadcast(Intent("SPLIT_PROGRESS").apply {
-                        setPackage(packageName)
-                        putExtra("percent", progress.percent)
-                        putExtra("currentClip", progress.currentClip)
-                        putExtra("totalClips", progress.totalClips)
-                        putExtra("status", progress.status)
-                        putExtra("fileName", progress.currentFileName)
-                        putExtra("etaMs", progress.estimatedRemainingMs)
-                    })
+                    if (!isCancelled) {
+                        updateNotification(progress)
+                        sendBroadcast(Intent(BROADCAST_PROGRESS).apply {
+                            setPackage(packageName)
+                            putExtra("percent", progress.percent)
+                            putExtra("currentClip", progress.currentClip)
+                            putExtra("totalClips", progress.totalClips)
+                            putExtra("status", progress.status)
+                            putExtra("fileName", progress.currentFileName)
+                            putExtra("etaMs", progress.estimatedRemainingMs)
+                        })
+                    }
                 },
                 isCancelled = { isCancelled || !isActive }
             )
 
-            sendBroadcast(Intent("SPLIT_FINISHED").apply {
+            sendBroadcast(Intent(BROADCAST_FINISHED).apply {
                 setPackage(packageName)
                 putExtra("success", result.success)
+                putExtra("wasCancelled", result.wasCancelled)
                 putExtra("clipsCreated", result.clipsCreated)
                 putExtra("error", result.errorMessage)
                 putExtra("timeMs", result.totalTimeMs)
+                putExtra("outputFolderDisplay", result.outputFolderDisplay)
                 putParcelableArrayListExtra("outputUris", ArrayList(result.outputUris))
+                putExtra("exportedClips", ArrayList<ExportedClip>(result.exportedClips))
             })
 
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -114,10 +134,10 @@ class VideoSplitterService : Service() {
 
     private fun updateNotification(progress: SplitProgress) {
         val notification = buildNotification(
-            progress.status,
-            progress.percent,
-            progress.currentClip,
-            progress.totalClips
+            status = progress.status,
+            percent = progress.percent,
+            current = progress.currentClip,
+            total = progress.totalClips
         )
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, notification)
@@ -134,18 +154,36 @@ class VideoSplitterService : Service() {
         }
         val cancelPending = PendingIntent.getService(
             this,
-            0,
+            101,
             cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPending = PendingIntent.getActivity(
+            this,
+            102,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val contentText = if (total > 0) {
+            "Clip $current/$total • $percent%"
+        } else {
+            status
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Video Splitter Pro")
-            .setContentText(if (total > 0) "$status ($current/$total)" else status)
+            .setContentText(contentText)
+            .setSubText(status)
             .setSmallIcon(android.R.drawable.ic_menu_crop)
-            .setProgress(100, percent, false)
+            .setContentIntent(contentPending)
+            .setProgress(100, percent.coerceIn(0, 100), total == 0)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_delete, "Cancel", cancelPending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPending)
             .setOnlyAlertOnce(true)
             .build()
     }
@@ -156,7 +194,7 @@ class VideoSplitterService : Service() {
             "Video Splitting",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shows progress while splitting videos"
+            description = "Shows live progress while splitting videos"
         }
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(channel)
@@ -164,6 +202,7 @@ class VideoSplitterService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isCancelled = true
         job?.cancel()
         serviceScope.cancel()
     }

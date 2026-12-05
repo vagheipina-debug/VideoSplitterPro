@@ -1,9 +1,10 @@
 package com.videosplitter.pro.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.videosplitter.pro.SplitterViewModel
 import com.videosplitter.pro.ui.screens.CompletionScreen
 import com.videosplitter.pro.ui.screens.MainScreen
@@ -18,11 +19,14 @@ fun VideoSplitterApp(
     onStartSplitting: () -> Unit,
     onCancel: () -> Unit
 ) {
-    val uiState by viewModel.uiState.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     when {
         uiState.isProcessing -> {
+            BackHandler(enabled = true) {
+                // Prevent accidental back exit while exporting; user can tap Cancel
+            }
             ProcessingScreen(
                 percent = uiState.progressPercent,
                 currentClip = uiState.currentClip,
@@ -30,27 +34,62 @@ fun VideoSplitterApp(
                 status = uiState.statusText,
                 currentFileName = uiState.currentFileName,
                 estimatedRemainingMs = uiState.estimatedRemainingMs,
+                audioOnly = uiState.audioOnly,
                 onCancel = onCancel
             )
         }
 
         uiState.isCompleted || uiState.errorMessage != null -> {
+            BackHandler(enabled = true) {
+                if (uiState.isCompleted) {
+                    viewModel.resetForAnotherVideo()
+                } else {
+                    viewModel.dismissError()
+                }
+            }
             CompletionScreen(
                 success = uiState.isCompleted,
                 clipsCreated = uiState.clipsCreated,
+                exportedClips = uiState.exportedClips,
+                outputFolderDisplay = uiState.completedFolderDisplay,
                 processingTimeMs = uiState.processingTimeMs,
                 errorMessage = uiState.errorMessage,
+                audioOnly = uiState.audioOnly,
                 onOpenFolder = {
-                    IntentHelpers.openOutputFolder(context, uiState.outputFolderUri)
+                    IntentHelpers.openOutputLocation(
+                        context = context,
+                        folderUri = uiState.outputFolderUri,
+                        isAudioOnly = uiState.audioOnly
+                    )
                 },
-                onShare = {
-                    if (uiState.createdClipUris.isNotEmpty()) {
-                        IntentHelpers.shareClips(context, uiState.createdClipUris)
+                onShareAllInOrder = {
+                    IntentHelpers.shareClipsInOrder(
+                        context = context,
+                        clipUris = uiState.createdClipUris,
+                        isAudioOnly = uiState.audioOnly
+                    )
+                },
+                onShareSingleClip = { uri ->
+                    IntentHelpers.shareClipsInOrder(
+                        context = context,
+                        clipUris = listOf(uri),
+                        isAudioOnly = uiState.audioOnly
+                    )
+                },
+                onOpenClipExternally = { uri ->
+                    IntentHelpers.openClipExternally(
+                        context = context,
+                        clipUri = uri,
+                        isAudioOnly = uiState.audioOnly
+                    )
+                },
+                onSplitAnother = {
+                    if (uiState.isCompleted) {
+                        viewModel.resetForAnotherVideo()
                     } else {
-                        IntentHelpers.shareFromFolder(context, uiState.outputFolderUri)
+                        viewModel.dismissError()
                     }
-                },
-                onSplitAnother = { viewModel.reset() }
+                }
             )
         }
 
@@ -59,8 +98,22 @@ fun VideoSplitterApp(
                 uiState = uiState,
                 onSelectVideo = onSelectVideo,
                 onSelectFolder = onSelectFolder,
-                onClipDurationChange = { viewModel.updateClipDuration(it) },
+                onClearCustomFolder = { viewModel.clearCustomOutputFolder() },
+                onModeChange = { viewModel.selectSplitMode(it) },
+                onSocialPresetChange = { viewModel.selectSocialPreset(it) },
+                onCustomDurationChange = { h, m, s -> viewModel.updateCustomDuration(h, m, s) },
+                onTargetPartsChange = { viewModel.updateTargetParts(it) },
+                onMaxFileSizeChange = { viewModel.updateMaxFileSizeMb(it) },
+                onScrubberChange = { viewModel.updateScrubberPosition(it) },
+                onAddSplitMarker = { viewModel.addSplitMarkerAtScrubber() },
+                onRemoveSplitMarker = { viewModel.removeSplitMarker(it) },
+                onClearSplitMarkers = { viewModel.clearAllSplitMarkers() },
+                onToggleSegmentIncluded = { viewModel.toggleSegmentIncluded(it) },
+                onAudioOnlyChange = { viewModel.setAudioOnly(it) },
                 onNamingConfigChange = { viewModel.updateNamingConfig(it) },
+                onApplyProfile = { viewModel.applyProfile(it) },
+                onSaveProfile = { viewModel.saveCurrentProfile(it) },
+                onDeleteProfile = { viewModel.deleteProfile(it) },
                 onThemeChange = { viewModel.setTheme(it) },
                 onStart = onStartSplitting
             )

@@ -1,20 +1,29 @@
 package com.videosplitter.pro.util
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 data class VideoInfo(
     val displayName: String,
+    val durationMs: Long,
     val durationSec: Long,
     val width: Int,
     val height: Int,
+    val rotation: Int,
     val frameRate: Float?,
     val bitrate: Long?,
     val sizeBytes: Long,
-    val mimeType: String?
+    val mimeType: String?,
+    val hasVideoTrack: Boolean,
+    val hasAudioTrack: Boolean
 ) {
     val resolution: String
         get() = if (width > 0 && height > 0) "${width}x${height}" else "Unknown"
@@ -23,12 +32,7 @@ data class VideoInfo(
         get() = sizeBytes / (1024.0 * 1024.0)
 
     val formattedDuration: String
-        get() {
-            val h = durationSec / 3600
-            val m = (durationSec % 3600) / 60
-            val s = durationSec % 60
-            return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-        }
+        get() = StorageHelper.formatDurationMs(durationMs)
 }
 
 object MediaInfoExtractor {
@@ -37,8 +41,24 @@ object MediaInfoExtractor {
 
     fun extract(context: Context, uri: Uri): VideoInfo? {
         return try {
-            val displayName = getDisplayName(context, uri) ?: "Unknown"
+            val displayName = getDisplayName(context, uri) ?: "Selected_Video.mp4"
             val sizeBytes = getFileSize(context, uri)
+
+            var hasVideo = false
+            var hasAudio = false
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(context, uri, null)
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/")) hasVideo = true
+                    if (mime.startsWith("audio/")) hasAudio = true
+                }
+            } catch (_: Exception) {
+                hasVideo = true
+            } finally {
+                try { extractor.release() } catch (_: Exception) {}
+            }
 
             MediaMetadataRetriever().use { retriever ->
                 retriever.setDataSource(context, uri)
@@ -55,6 +75,10 @@ object MediaInfoExtractor {
                     MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
                 )?.toIntOrNull() ?: 0
 
+                val rotation = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                )?.toIntOrNull() ?: 0
+
                 val frameRate = retriever.extractMetadata(
                     MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
                 )?.toFloatOrNull()
@@ -69,17 +93,40 @@ object MediaInfoExtractor {
 
                 VideoInfo(
                     displayName = displayName,
-                    durationSec = durationMs / 1000L,
+                    durationMs = durationMs,
+                    durationSec = (durationMs / 1000L).coerceAtLeast(if (durationMs > 0) 1L else 0L),
                     width = width,
                     height = height,
+                    rotation = rotation,
                     frameRate = frameRate,
                     bitrate = bitrate,
                     sizeBytes = sizeBytes,
-                    mimeType = mimeType
+                    mimeType = mimeType,
+                    hasVideoTrack = hasVideo,
+                    hasAudioTrack = hasAudio
                 )
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to extract media info", e)
+            null
+        }
+    }
+
+    suspend fun extractThumbnailAt(
+        context: Context,
+        uri: Uri,
+        timeUs: Long
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            MediaMetadataRetriever().use { retriever ->
+                retriever.setDataSource(context, uri)
+                retriever.getFrameAtTime(
+                    timeUs.coerceAtLeast(0L),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Thumbnail extraction failed at $timeUs", e)
             null
         }
     }
@@ -92,7 +139,7 @@ object MediaInfoExtractor {
                     cursor.getString(nameIndex)
                 } else null
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
@@ -105,7 +152,7 @@ object MediaInfoExtractor {
                     cursor.getLong(sizeIndex)
                 } else 0L
             } ?: 0L
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             0L
         }
     }

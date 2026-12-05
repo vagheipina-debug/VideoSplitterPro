@@ -3,7 +3,7 @@ package com.videosplitter.pro.splitter
 import java.io.Serializable
 
 data class NamingConfig(
-    val baseName: String = "Part",
+    val baseName: String = "Video",
     val startNumber: Int = 1,
     val digitCount: Int = 3,
     val includePartLabel: Boolean = true,
@@ -11,16 +11,22 @@ data class NamingConfig(
     val extension: String = "mp4"
 ) : Serializable {
 
-    fun generateFileName(index: Int): String {
-        val number = startNumber + index
-        val padded = number.toString().padStart(digitCount, '0')
-        val partLabel = if (includePartLabel) "Part$separator" else ""
-        val raw = "${baseName}${separator}${partLabel}${padded}.$extension"
-        return sanitizeFileName(raw)
+    fun effectiveExtension(audioOnly: Boolean = false): String {
+        return if (audioOnly) "m4a" else extension.ifBlank { "mp4" }
     }
 
-    fun preview(count: Int = 5): List<String> {
-        return (0 until count).map { generateFileName(it) }
+    fun generateFileName(index: Int, audioOnly: Boolean = false): String {
+        val number = startNumber + index
+        val padded = number.toString().padStart(digitCount.coerceIn(1, 4), '0')
+        val safeBase = sanitizeFileName(baseName)
+        val partLabel = if (includePartLabel) "Part$separator" else ""
+        val ext = effectiveExtension(audioOnly)
+        return sanitizeFileName("${safeBase}${separator}${partLabel}${padded}.$ext")
+    }
+
+    fun preview(count: Int = 4, audioOnly: Boolean = false): List<String> {
+        val safeCount = count.coerceIn(1, 10)
+        return (0 until safeCount).map { generateFileName(it, audioOnly) }
     }
 
     companion object {
@@ -29,7 +35,7 @@ data class NamingConfig(
             return name
                 .replace(illegal, "_")
                 .trim()
-                .ifBlank { "Part" }
+                .ifBlank { "Video" }
                 .take(180)
         }
     }

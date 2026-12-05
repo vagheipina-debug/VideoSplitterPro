@@ -1,0 +1,6 @@
+{
+  "name": "Video Splitter Pro",
+  "description": "Lossless Android video splitter with social presets, timeline multi-trim, size caps, audio-only export, and saved profiles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
