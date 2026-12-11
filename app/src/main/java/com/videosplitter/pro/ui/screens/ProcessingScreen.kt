@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.videosplitter.pro.splitter.VideoAspectRatio
 import com.videosplitter.pro.ui.theme.MonoFontFamily
 
 @Composable
@@ -54,6 +55,7 @@ fun ProcessingScreen(
     currentFileName: String,
     estimatedRemainingMs: Long,
     audioOnly: Boolean,
+    videoAspectRatio: VideoAspectRatio = VideoAspectRatio.ORIGINAL,
     onCancel: () -> Unit
 ) {
     val animatedOverall by animateFloatAsState(
@@ -134,8 +136,14 @@ fun ProcessingScreen(
                             modifier = Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                        val modeBadge = when {
+                            audioOnly -> "LOSSLESS M4A AUDIO COPY"
+                            videoAspectRatio != VideoAspectRatio.ORIGINAL ->
+                                "GPU TRANSCODE • ${videoAspectRatio.shortLabel.uppercase()}"
+                            else -> "LOSSLESS KEYFRAME COPY"
+                        }
                         Text(
-                            text = if (audioOnly) "LOSSLESS M4A AUDIO COPY" else "LOSSLESS KEYFRAME COPY",
+                            text = modeBadge,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
@@ -143,7 +151,11 @@ fun ProcessingScreen(
                 }
 
                 Text(
-                    text = if (audioOnly) "Extracting Audio Clips" else "Splitting Video",
+                    text = when {
+                        audioOnly -> "Extracting Audio Clips"
+                        videoAspectRatio != VideoAspectRatio.ORIGINAL -> "Converting to ${videoAspectRatio.shortLabel}"
+                        else -> "Splitting Video"
+                    },
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center

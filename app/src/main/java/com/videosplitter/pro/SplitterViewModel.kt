@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.videosplitter.pro.data.SavedSplitProfile
 import com.videosplitter.pro.data.SplitProfileRepository
+import com.videosplitter.pro.splitter.CustomTimeRange
 import com.videosplitter.pro.splitter.ExportedClip
 import com.videosplitter.pro.splitter.NamingConfig
 import com.videosplitter.pro.splitter.OutputEstimate
@@ -18,6 +19,7 @@ import com.videosplitter.pro.splitter.SocialPreset
 import com.videosplitter.pro.splitter.SplitMode
 import com.videosplitter.pro.splitter.SplitRequest
 import com.videosplitter.pro.splitter.TimelineSegment
+import com.videosplitter.pro.splitter.VideoAspectRatio
 import com.videosplitter.pro.splitter.VideoSplitterEngine
 import com.videosplitter.pro.util.MediaInfoExtractor
 import com.videosplitter.pro.util.StorageHelper
@@ -32,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 
 enum class AppTheme { SYSTEM, LIGHT, DARK }
 
@@ -53,8 +56,17 @@ data class UiState(
     val customHours: Int = 0,
     val customMinutes: Int = 1,
     val customSeconds: Int = 0,
+
+    // Custom Time Required Splitting (exact Start -> End time ranges + optional sub-split)
+    val customTimeRanges: List<CustomTimeRange> = listOf(CustomTimeRange(startSec = 0L, endSec = 30L)),
+    val customRangeSubSplitEnabled: Boolean = false,
+    val customRangeSubSplitSec: Long = 30L,
+
     val targetParts: Int = 4,
     val maxFileSizeMb: Double = 25.0,
+
+    // Video Format / Aspect Ratio (e.g. Original, 9:16 Fill, 9:16 Fit, 1:1, 16:9)
+    val videoAspectRatio: VideoAspectRatio = VideoAspectRatio.ORIGINAL,
 
     // Multi-Trim & Timeline state
     val scrubberPositionMs: Long = 0L,
@@ -95,10 +107,41 @@ data class UiState(
     val customDurationSec: Long
         get() = (customHours * 3600L) + (customMinutes * 60L) + customSeconds
 
+    val resolvedCustomRangeSpecs: List<SegmentSpec>
+        get() {
+            val maxDurUs = if (videoDurationMs > 0L) videoDurationMs * 1000L else Long.MAX_VALUE
+            val results = mutableListOf<SegmentSpec>()
+            val intervalUs = customRangeSubSplitSec.coerceAtLeast(1L) * 1_000_000L
+
+            customTimeRanges.forEach { range ->
+                val startUs = (range.startSec * 1_000_000L).coerceIn(0L, maxDurUs)
+                val endUs = (range.endSec * 1_000_000L).coerceIn(0L, maxDurUs)
+                if (endUs > startUs) {
+                    if (customRangeSubSplitEnabled && intervalUs > 0L) {
+                        var cursor = startUs
+                        while (cursor < endUs) {
+                            val chunkEnd = min(cursor + intervalUs, endUs)
+                            if (chunkEnd - cursor >= 500_000L) {
+                                results.add(SegmentSpec(cursor, chunkEnd))
+                            }
+                            cursor = chunkEnd
+                        }
+                    } else {
+                        results.add(SegmentSpec(startUs, endUs))
+                    }
+                }
+            }
+            return results
+        }
+
     val effectiveClipDurationSec: Long
         get() = when (splitMode) {
             SplitMode.SOCIAL_PRESETS -> selectedPreset.durationSec
             SplitMode.CUSTOM_DURATION -> customDurationSec.coerceAtLeast(1L)
+            SplitMode.CUSTOM_RANGE -> {
+                val specs = resolvedCustomRangeSpecs
+                if (specs.isEmpty()) 0L else (specs.sumOf { it.durationUs } / specs.size / 1_000_000L).coerceAtLeast(1L)
+            }
             SplitMode.BY_PARTS -> {
                 val dur = videoDurationSec ?: 60L
                 max(1L, dur / targetParts.coerceAtLeast(1))
@@ -150,6 +193,7 @@ data class UiState(
             return when (splitMode) {
                 SplitMode.SOCIAL_PRESETS -> selectedPreset.durationSec > 0L
                 SplitMode.CUSTOM_DURATION -> customDurationSec > 0L
+                SplitMode.CUSTOM_RANGE -> resolvedCustomRangeSpecs.isNotEmpty()
                 SplitMode.BY_PARTS -> targetParts >= 1
                 SplitMode.MAX_FILE_SIZE -> maxFileSizeMb >= 1.0
                 SplitMode.MULTI_TRIM -> timelineSegments.any { it.isIncluded && it.durationMs >= 500L }
@@ -161,6 +205,7 @@ data class UiState(
             val firstFile = namingConfig.generateFileName(0, audioOnly)
             val totalSec = (videoDurationMs / 1000.0).coerceAtLeast(0.0)
             val effectiveMb = effectiveSourceSizeMb()
+            val ratioLabel = if (audioOnly) "M4A Audio" else videoAspectRatio.shortLabel
 
             if (videoDurationMs <= 0L) {
                 return OutputEstimate(
@@ -168,7 +213,8 @@ data class UiState(
                     clipCount = 0,
                     approxSizeMbPerClip = 0.0,
                     effectiveClipDurationSec = effectiveClipDurationSec.toDouble(),
-                    isAudioOnly = audioOnly
+                    isAudioOnly = audioOnly,
+                    aspectRatioLabel = ratioLabel
                 )
             }
 
@@ -181,7 +227,8 @@ data class UiState(
                         clipCount = count,
                         approxSizeMbPerClip = if (effectiveMb > 0) effectiveMb / count else 0.0,
                         effectiveClipDurationSec = segSec,
-                        isAudioOnly = audioOnly
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
                     )
                 }
                 SplitMode.CUSTOM_DURATION -> {
@@ -192,7 +239,24 @@ data class UiState(
                         clipCount = count,
                         approxSizeMbPerClip = if (effectiveMb > 0) effectiveMb / count else 0.0,
                         effectiveClipDurationSec = segSec,
-                        isAudioOnly = audioOnly
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
+                    )
+                }
+                SplitMode.CUSTOM_RANGE -> {
+                    val specs = resolvedCustomRangeSpecs
+                    val count = specs.size
+                    val includedDurationSec = specs.sumOf { it.durationUs } / 1_000_000.0
+                    val ratio = if (totalSec > 0) (includedDurationSec / totalSec).coerceIn(0.0, 1.0) else 0.0
+                    val avgMb = if (count > 0 && effectiveMb > 0) (effectiveMb * ratio) / count else 0.0
+                    val avgSec = if (count > 0) includedDurationSec / count else 0.0
+                    OutputEstimate(
+                        firstFileName = firstFile,
+                        clipCount = count,
+                        approxSizeMbPerClip = avgMb,
+                        effectiveClipDurationSec = avgSec,
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
                     )
                 }
                 SplitMode.BY_PARTS -> {
@@ -202,7 +266,8 @@ data class UiState(
                         clipCount = count,
                         approxSizeMbPerClip = if (effectiveMb > 0) effectiveMb / count else 0.0,
                         effectiveClipDurationSec = totalSec / count,
-                        isAudioOnly = audioOnly
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
                     )
                 }
                 SplitMode.MAX_FILE_SIZE -> {
@@ -214,7 +279,8 @@ data class UiState(
                         clipCount = count,
                         approxSizeMbPerClip = avgMb,
                         effectiveClipDurationSec = totalSec / count,
-                        isAudioOnly = audioOnly
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
                     )
                 }
                 SplitMode.MULTI_TRIM -> {
@@ -229,7 +295,8 @@ data class UiState(
                         clipCount = count,
                         approxSizeMbPerClip = avgMb,
                         effectiveClipDurationSec = avgSec,
-                        isAudioOnly = audioOnly
+                        isAudioOnly = audioOnly,
+                        aspectRatioLabel = ratioLabel
                     )
                 }
             }
@@ -259,12 +326,13 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             val info = withContext(Dispatchers.IO) { MediaInfoExtractor.extract(context, uri) }
             val name = info?.displayName ?: getFileName(context, uri) ?: "Selected_Video.mp4"
             val durationMs = info?.durationMs ?: 0L
+            val durationSec = (durationMs / 1000L).coerceAtLeast(1L)
             val sizeBytes = info?.sizeBytes ?: 0L
             val currentAudioOnly = _uiState.value.audioOnly
             val storageCheck = StorageHelper.checkAvailableStorage(context, sizeBytes, currentAudioOnly)
 
-            // Default one helpful midpoint marker for Multi-Trim if video is >= 4s
             val initialMarkers = if (durationMs >= 4000L) listOf(durationMs / 2L) else emptyList()
+            val initialRangeEnd = min(60L, durationSec)
 
             _uiState.update { state ->
                 state.copy(
@@ -279,6 +347,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
                     scrubberPositionMs = 0L,
                     splitMarkersMs = initialMarkers,
                     skippedSegmentIndices = emptySet(),
+                    customTimeRanges = listOf(CustomTimeRange(startSec = 0L, endSec = initialRangeEnd)),
                     availableStorageBytes = storageCheck.availableBytes,
                     storageWarning = if (storageCheck.hasEnoughSpace) null else {
                         "Low storage: ${StorageHelper.formatBytes(storageCheck.availableBytes)} free, need > ${StorageHelper.formatBytes(storageCheck.requiredBytes)}"
@@ -320,6 +389,15 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun selectVideoAspectRatio(ratio: VideoAspectRatio) {
+        _uiState.update {
+            it.copy(
+                videoAspectRatio = ratio,
+                activeProfileId = null
+            )
+        }
+    }
+
     fun updateCustomDuration(hours: Int, minutes: Int, seconds: Int) {
         _uiState.update {
             it.copy(
@@ -327,6 +405,50 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
                 customMinutes = minutes.coerceIn(0, 59),
                 customSeconds = seconds.coerceIn(0, 59),
                 activeProfileId = null
+            )
+        }
+    }
+
+    fun addCustomTimeRange() {
+        _uiState.update { state ->
+            val maxSec = (state.videoDurationSec ?: 300L).coerceAtLeast(2L)
+            val lastEnd = state.customTimeRanges.lastOrNull()?.endSec ?: 0L
+            val nextStart = lastEnd.coerceIn(0L, (maxSec - 1L).coerceAtLeast(0L))
+            val nextEnd = min(nextStart + 30L, maxSec).coerceAtLeast(nextStart + 1L)
+            state.copy(
+                customTimeRanges = state.customTimeRanges + CustomTimeRange(
+                    startSec = nextStart,
+                    endSec = nextEnd
+                )
+            )
+        }
+    }
+
+    fun updateCustomTimeRange(id: String, startSec: Long, endSec: Long) {
+        _uiState.update { state ->
+            val maxSec = (state.videoDurationSec ?: 86399L).coerceAtLeast(1L)
+            val clampedStart = startSec.coerceIn(0L, maxSec)
+            val clampedEnd = endSec.coerceIn(0L, maxSec)
+            state.copy(
+                customTimeRanges = state.customTimeRanges.map { r ->
+                    if (r.id == id) r.copy(startSec = clampedStart, endSec = clampedEnd) else r
+                }
+            )
+        }
+    }
+
+    fun removeCustomTimeRange(id: String) {
+        _uiState.update { state ->
+            if (state.customTimeRanges.size <= 1) return@update state
+            state.copy(customTimeRanges = state.customTimeRanges.filterNot { it.id == id })
+        }
+    }
+
+    fun updateCustomRangeSubSplit(enabled: Boolean, intervalSec: Long) {
+        _uiState.update {
+            it.copy(
+                customRangeSubSplitEnabled = enabled,
+                customRangeSubSplitSec = intervalSec.coerceIn(1L, 36000L)
             )
         }
     }
@@ -353,7 +475,6 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             val pos = state.scrubberPositionMs
             val dur = state.videoDurationMs
             if (dur <= 1000L || pos <= 500L || pos >= dur - 500L) return@update state
-            // Avoid duplicate markers within 500ms
             if (state.splitMarkersMs.any { kotlin.math.abs(it - pos) < 500L }) return@update state
             state.copy(
                 splitMarkersMs = (state.splitMarkersMs + pos).sorted(),
@@ -417,6 +538,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             },
             targetParts = state.targetParts,
             maxFileSizeMb = state.maxFileSizeMb,
+            videoAspectRatio = state.videoAspectRatio,
             audioOnly = state.audioOnly,
             namingConfig = state.namingConfig
         )
@@ -434,7 +556,6 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             val storageCheck = if (state.videoSizeBytes > 0L) {
                 StorageHelper.checkAvailableStorage(ctx, state.videoSizeBytes, profile.audioOnly)
             } else null
-            // Keep video's base name if a video is selected and profile has default baseName, otherwise apply template
             state.copy(
                 splitMode = profile.mode,
                 selectedPreset = profile.socialPreset,
@@ -443,6 +564,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
                 customSeconds = secs,
                 targetParts = profile.targetParts,
                 maxFileSizeMb = profile.maxFileSizeMb,
+                videoAspectRatio = profile.videoAspectRatio,
                 audioOnly = profile.audioOnly,
                 namingConfig = profile.namingConfig,
                 activeProfileId = profile.id,
@@ -478,12 +600,12 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             return null
         }
 
-        val manualSpecs = if (state.splitMode == SplitMode.MULTI_TRIM) {
-            state.timelineSegments
+        val manualSpecs = when (state.splitMode) {
+            SplitMode.MULTI_TRIM -> state.timelineSegments
                 .filter { it.isIncluded && it.durationMs >= 500L }
                 .map { SegmentSpec(startUs = it.startMs * 1000L, endUs = it.endMs * 1000L) }
-        } else {
-            emptyList()
+            SplitMode.CUSTOM_RANGE -> state.resolvedCustomRangeSpecs
+            else -> emptyList()
         }
 
         return SplitRequest(
@@ -496,6 +618,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
             targetParts = state.targetParts,
             maxFileSizeMb = state.maxFileSizeMb,
             manualSegments = manualSpecs,
+            videoAspectRatio = if (state.audioOnly) VideoAspectRatio.ORIGINAL else state.videoAspectRatio,
             audioOnly = state.audioOnly,
             namingConfig = state.namingConfig
         )
@@ -514,7 +637,13 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
                 progressPercent = 0,
                 currentClip = 0,
                 totalClips = 0,
-                statusText = if (processing) "Initializing lossless muxer..." else "",
+                statusText = if (processing) {
+                    if (!it.audioOnly && it.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                        "Preparing ${it.videoAspectRatio.shortLabel} export..."
+                    } else {
+                        "Initializing lossless muxer..."
+                    }
+                } else "",
                 currentFileName = "",
                 estimatedRemainingMs = 0L,
                 createdClipUris = emptyList(),
@@ -590,6 +719,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
                 customSeconds = state.customSeconds,
                 targetParts = state.targetParts,
                 maxFileSizeMb = state.maxFileSizeMb,
+                videoAspectRatio = state.videoAspectRatio,
                 audioOnly = state.audioOnly,
                 namingConfig = state.namingConfig,
                 savedProfiles = state.savedProfiles,
@@ -608,7 +738,7 @@ class SplitterViewModel(application: Application) : AndroidViewModel(application
     private fun loadThumbnailAt(uri: Uri, timeUs: Long) {
         thumbnailJob?.cancel()
         thumbnailJob = viewModelScope.launch {
-            delay(80L) // Debounce fast scrubbing
+            delay(80L)
             val bmp = MediaInfoExtractor.extractThumbnailAt(getApplication(), uri, timeUs)
             if (bmp != null) {
                 _uiState.update { it.copy(scrubberThumbnail = bmp) }

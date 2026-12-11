@@ -35,6 +35,7 @@ fun VideoSplitterApp(
                 currentFileName = uiState.currentFileName,
                 estimatedRemainingMs = uiState.estimatedRemainingMs,
                 audioOnly = uiState.audioOnly,
+                videoAspectRatio = uiState.videoAspectRatio,
                 onCancel = onCancel
             )
         }
@@ -102,8 +103,13 @@ fun VideoSplitterApp(
                 onModeChange = { viewModel.selectSplitMode(it) },
                 onSocialPresetChange = { viewModel.selectSocialPreset(it) },
                 onCustomDurationChange = { h, m, s -> viewModel.updateCustomDuration(h, m, s) },
+                onAddCustomTimeRange = { viewModel.addCustomTimeRange() },
+                onUpdateCustomTimeRange = { id, start, end -> viewModel.updateCustomTimeRange(id, start, end) },
+                onRemoveCustomTimeRange = { id -> viewModel.removeCustomTimeRange(id) },
+                onUpdateCustomRangeSubSplit = { enabled, sec -> viewModel.updateCustomRangeSubSplit(enabled, sec) },
                 onTargetPartsChange = { viewModel.updateTargetParts(it) },
                 onMaxFileSizeChange = { viewModel.updateMaxFileSizeMb(it) },
+                onAspectRatioChange = { viewModel.selectVideoAspectRatio(it) },
                 onScrubberChange = { viewModel.updateScrubberPosition(it) },
                 onAddSplitMarker = { viewModel.addSplitMarkerAtScrubber() },
                 onRemoveSplitMarker = { viewModel.removeSplitMarker(it) },

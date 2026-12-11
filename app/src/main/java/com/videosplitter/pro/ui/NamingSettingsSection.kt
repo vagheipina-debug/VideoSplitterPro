@@ -259,9 +259,9 @@ private fun LiveOutputSummaryCard(
                     "lossless"
                 }
                 val clipLabel = if (estimate.clipCount == 1) "1 clip" else "~${estimate.clipCount} clips"
-                "Output: ${estimate.firstFileName} • $clipLabel • $sizeStr"
+                "Output: ${estimate.firstFileName} • ${estimate.aspectRatioLabel} • $clipLabel • $sizeStr"
             } else {
-                "Output: ${estimate.firstFileName} • Select a video to calculate clips & size"
+                "Output: ${estimate.firstFileName} • ${estimate.aspectRatioLabel} • Select a video to preview"
             }
 
             Text(

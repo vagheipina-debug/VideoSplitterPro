@@ -4,6 +4,7 @@ import android.content.Context
 import com.videosplitter.pro.splitter.NamingConfig
 import com.videosplitter.pro.splitter.SocialPreset
 import com.videosplitter.pro.splitter.SplitMode
+import com.videosplitter.pro.splitter.VideoAspectRatio
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -16,6 +17,7 @@ data class SavedSplitProfile(
     val clipDurationSec: Long = 60L,
     val targetParts: Int = 4,
     val maxFileSizeMb: Double = 25.0,
+    val videoAspectRatio: VideoAspectRatio = VideoAspectRatio.ORIGINAL,
     val audioOnly: Boolean = false,
     val namingConfig: NamingConfig = NamingConfig()
 )
@@ -56,6 +58,10 @@ class SplitProfileRepository(context: Context) {
                         SocialPreset.valueOf(obj.optString("socialPreset", SocialPreset.WHATSAPP_60.name))
                     }.getOrDefault(SocialPreset.WHATSAPP_60)
 
+                    val aspectRatio = runCatching {
+                        VideoAspectRatio.valueOf(obj.optString("videoAspectRatio", VideoAspectRatio.ORIGINAL.name))
+                    }.getOrDefault(VideoAspectRatio.ORIGINAL)
+
                     add(
                         SavedSplitProfile(
                             id = obj.optString("id", UUID.randomUUID().toString()),
@@ -65,6 +71,7 @@ class SplitProfileRepository(context: Context) {
                             clipDurationSec = obj.optLong("clipDurationSec", 60L),
                             targetParts = obj.optInt("targetParts", 4),
                             maxFileSizeMb = obj.optDouble("maxFileSizeMb", 25.0),
+                            videoAspectRatio = aspectRatio,
                             audioOnly = obj.optBoolean("audioOnly", false),
                             namingConfig = naming
                         )
@@ -107,6 +114,7 @@ class SplitProfileRepository(context: Context) {
                 put("clipDurationSec", p.clipDurationSec)
                 put("targetParts", p.targetParts)
                 put("maxFileSizeMb", p.maxFileSizeMb)
+                put("videoAspectRatio", p.videoAspectRatio.name)
                 put("audioOnly", p.audioOnly)
                 put("namingConfig", namingObj)
             }
@@ -117,11 +125,22 @@ class SplitProfileRepository(context: Context) {
 
     private fun defaultProfiles(): List<SavedSplitProfile> = listOf(
         SavedSplitProfile(
+            id = "preset_reels_9_16",
+            name = "Reels 9:16 • 60s",
+            mode = SplitMode.SOCIAL_PRESETS,
+            socialPreset = SocialPreset.SHORTS_REELS_60,
+            clipDurationSec = 60L,
+            videoAspectRatio = VideoAspectRatio.VERTICAL_9_16_CROP,
+            audioOnly = false,
+            namingConfig = NamingConfig(baseName = "Reel", digitCount = 2, includePartLabel = true)
+        ),
+        SavedSplitProfile(
             id = "preset_whatsapp_60",
             name = "WhatsApp 60s",
             mode = SplitMode.SOCIAL_PRESETS,
             socialPreset = SocialPreset.WHATSAPP_60,
             clipDurationSec = 60L,
+            videoAspectRatio = VideoAspectRatio.ORIGINAL,
             audioOnly = false,
             namingConfig = NamingConfig(baseName = "Status", digitCount = 2, includePartLabel = true)
         ),
@@ -130,6 +149,7 @@ class SplitProfileRepository(context: Context) {
             name = "25 MB Cap",
             mode = SplitMode.MAX_FILE_SIZE,
             maxFileSizeMb = 25.0,
+            videoAspectRatio = VideoAspectRatio.ORIGINAL,
             audioOnly = false,
             namingConfig = NamingConfig(baseName = "Clip", digitCount = 3, includePartLabel = false)
         ),
@@ -138,13 +158,14 @@ class SplitProfileRepository(context: Context) {
             name = "Podcast Audio 5m",
             mode = SplitMode.CUSTOM_DURATION,
             clipDurationSec = 300L,
+            videoAspectRatio = VideoAspectRatio.ORIGINAL,
             audioOnly = true,
             namingConfig = NamingConfig(baseName = "Episode", digitCount = 2, includePartLabel = true)
         )
     )
 
     companion object {
-        private const val PREFS_NAME = "video_splitter_profiles_v1"
+        private const val PREFS_NAME = "video_splitter_profiles_v2"
         private const val KEY_PROFILES = "saved_profiles_json"
     }
 }

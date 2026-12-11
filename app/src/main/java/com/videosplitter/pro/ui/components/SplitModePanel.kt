@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -86,6 +87,10 @@ fun SplitModePanel(
     onModeChange: (SplitMode) -> Unit,
     onSocialPresetChange: (SocialPreset) -> Unit,
     onCustomDurationChange: (Int, Int, Int) -> Unit,
+    onAddCustomTimeRange: () -> Unit,
+    onUpdateCustomTimeRange: (String, Long, Long) -> Unit,
+    onRemoveCustomTimeRange: (String) -> Unit,
+    onUpdateCustomRangeSubSplit: (Boolean, Long) -> Unit,
     onTargetPartsChange: (Int) -> Unit,
     onMaxFileSizeChange: (Double) -> Unit,
     onScrubberChange: (Long) -> Unit,
@@ -120,7 +125,7 @@ fun SplitModePanel(
                 )
             }
 
-            // Horizontally scrollable Material 3 FilterChips for modes
+            // Horizontally scrollable Material 3 FilterChips for all 6 modes
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -138,6 +143,7 @@ fun SplitModePanel(
                                 imageVector = when (mode) {
                                     SplitMode.SOCIAL_PRESETS -> Icons.Default.Share
                                     SplitMode.CUSTOM_DURATION -> Icons.Default.Schedule
+                                    SplitMode.CUSTOM_RANGE -> Icons.Default.Timer
                                     SplitMode.BY_PARTS -> Icons.Default.GridView
                                     SplitMode.MAX_FILE_SIZE -> Icons.Default.DataUsage
                                     SplitMode.MULTI_TRIM -> Icons.Default.ContentCut
@@ -173,6 +179,18 @@ fun SplitModePanel(
                         minutes = uiState.customMinutes,
                         seconds = uiState.customSeconds,
                         onDurationChange = onCustomDurationChange
+                    )
+
+                    SplitMode.CUSTOM_RANGE -> CustomRangeEditor(
+                        ranges = uiState.customTimeRanges,
+                        videoDurationSec = uiState.videoDurationSec,
+                        subSplitEnabled = uiState.customRangeSubSplitEnabled,
+                        subSplitSec = uiState.customRangeSubSplitSec,
+                        resolvedClipCount = uiState.resolvedCustomRangeSpecs.size,
+                        onAddRange = onAddCustomTimeRange,
+                        onUpdateRange = onUpdateCustomTimeRange,
+                        onRemoveRange = onRemoveCustomTimeRange,
+                        onSubSplitChange = onUpdateCustomRangeSubSplit
                     )
 
                     SplitMode.BY_PARTS -> SplitByPartsContent(
@@ -276,7 +294,7 @@ private fun CustomDurationContent(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            text = "Pick exact clip length (Hours : Minutes : Seconds)",
+            text = "Type or tap +/- for exact clip length (Hours : Minutes : Seconds)",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -319,12 +337,13 @@ private fun CustomDurationContent(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             listOf(
+                Triple(0, 0, 15) to "15s",
                 Triple(0, 0, 30) to "30s",
+                Triple(0, 0, 45) to "45s",
                 Triple(0, 1, 0) to "1m",
                 Triple(0, 2, 0) to "2m",
                 Triple(0, 5, 0) to "5m",
-                Triple(0, 10, 0) to "10m",
-                Triple(0, 15, 0) to "15m"
+                Triple(0, 10, 0) to "10m"
             ).forEach { (hms, label) ->
                 val active = hours == hms.first && minutes == hms.second && seconds == hms.third
                 FilterChip(
@@ -346,6 +365,8 @@ private fun TimeUnitStepper(
     modifier: Modifier = Modifier,
     tag: String
 ) {
+    var textVal by remember(value) { mutableStateOf(String.format(Locale.US, "%02d", value)) }
+
     Surface(
         modifier = modifier,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -369,12 +390,25 @@ private fun TimeUnitStepper(
             ) {
                 Icon(Icons.Default.Add, contentDescription = "Increase $label")
             }
-            Text(
-                text = String.format(Locale.US, "%02d", value),
-                style = MaterialTheme.typography.headlineSmall,
-                fontFamily = MonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
+            OutlinedTextField(
+                value = textVal,
+                onValueChange = { raw ->
+                    val digits = raw.filter { it.isDigit() }.take(2)
+                    textVal = digits
+                    digits.toIntOrNull()?.let { parsed ->
+                        onValueChange(parsed.coerceIn(0, maxVal))
+                    }
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                ),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("${tag}_input")
             )
             FilledTonalIconButton(
                 onClick = { onValueChange((value - 1).coerceAtLeast(0)) },
@@ -566,7 +600,6 @@ private fun MultiTrimContent(
     val playheadColor = MaterialTheme.colorScheme.tertiary
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Live Scrubber Frame Preview
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -591,7 +624,6 @@ private fun MultiTrimContent(
                 )
             }
 
-            // Timestamp pill overlay
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                 shape = RoundedCornerShape(8.dp),
@@ -608,7 +640,6 @@ private fun MultiTrimContent(
             }
         }
 
-        // Visual Segment Bar Canvas
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -627,7 +658,6 @@ private fun MultiTrimContent(
                     cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
                 )
             }
-            // Marker lines
             markersMs.forEach { m ->
                 val mx = (m / total) * size.width
                 drawLine(
@@ -637,7 +667,6 @@ private fun MultiTrimContent(
                     strokeWidth = 3.dp.toPx()
                 )
             }
-            // Current playhead indicator
             val px = (scrubberMs / total) * size.width
             drawLine(
                 color = playheadColor,
@@ -647,7 +676,6 @@ private fun MultiTrimContent(
             )
         }
 
-        // Scrubber Slider
         Slider(
             value = scrubberMs.toFloat(),
             onValueChange = { onScrubberChange(it.toLong()) },
@@ -657,7 +685,6 @@ private fun MultiTrimContent(
                 .testTag("timeline_scrubber")
         )
 
-        // Drop Marker + Clear Actions
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -685,7 +712,6 @@ private fun MultiTrimContent(
             }
         }
 
-        // Marker Chips
         if (markersMs.isNotEmpty()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -715,7 +741,6 @@ private fun MultiTrimContent(
             }
         }
 
-        // Segment Keep / Skip Toggle List
         Text(
             text = "Segments (tap to skip unwanted parts)",
             style = MaterialTheme.typography.labelLarge

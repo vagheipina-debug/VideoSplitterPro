@@ -68,9 +68,11 @@ import com.videosplitter.pro.data.SavedSplitProfile
 import com.videosplitter.pro.splitter.NamingConfig
 import com.videosplitter.pro.splitter.SocialPreset
 import com.videosplitter.pro.splitter.SplitMode
+import com.videosplitter.pro.splitter.VideoAspectRatio
 import com.videosplitter.pro.ui.NamingSettingsSection
 import com.videosplitter.pro.ui.components.SavedProfilesSection
 import com.videosplitter.pro.ui.components.SplitModePanel
+import com.videosplitter.pro.ui.components.VideoFormatSection
 import com.videosplitter.pro.ui.theme.MonoFontFamily
 import com.videosplitter.pro.util.StorageHelper
 import java.util.Locale
@@ -85,8 +87,13 @@ fun MainScreen(
     onModeChange: (SplitMode) -> Unit,
     onSocialPresetChange: (SocialPreset) -> Unit,
     onCustomDurationChange: (Int, Int, Int) -> Unit,
+    onAddCustomTimeRange: () -> Unit,
+    onUpdateCustomTimeRange: (String, Long, Long) -> Unit,
+    onRemoveCustomTimeRange: (String) -> Unit,
+    onUpdateCustomRangeSubSplit: (Boolean, Long) -> Unit,
     onTargetPartsChange: (Int) -> Unit,
     onMaxFileSizeChange: (Double) -> Unit,
+    onAspectRatioChange: (VideoAspectRatio) -> Unit,
     onScrubberChange: (Long) -> Unit,
     onAddSplitMarker: () -> Unit,
     onRemoveSplitMarker: (Long) -> Unit,
@@ -116,7 +123,11 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            color = if (!uiState.audioOnly && uiState.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Row(
@@ -128,12 +139,24 @@ fun MainScreen(
                                     imageVector = Icons.Default.Bolt,
                                     contentDescription = null,
                                     modifier = Modifier.size(12.dp),
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                    tint = if (!uiState.audioOnly && uiState.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    }
                                 )
                                 Text(
-                                    text = "LOSSLESS",
+                                    text = if (!uiState.audioOnly && uiState.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                                        uiState.videoAspectRatio.shortLabel.uppercase()
+                                    } else {
+                                        "LOSSLESS"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = if (!uiState.audioOnly && uiState.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    }
                                 )
                             }
                         }
@@ -179,7 +202,6 @@ fun MainScreen(
             )
         },
         bottomBar = {
-            // Pinned primary Split Video action bar that never scrolls out of view
             Surface(
                 tonalElevation = 8.dp,
                 shadowElevation = 10.dp,
@@ -236,12 +258,15 @@ fun MainScreen(
                             contentDescription = null
                         )
                         Spacer(Modifier.width(10.dp))
+                        val ratioSuffix = if (!uiState.audioOnly && uiState.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                            " • ${uiState.videoAspectRatio.shortLabel}"
+                        } else ""
                         val label = when {
                             uiState.selectedVideoUri == null -> "Select a Video to Split"
                             uiState.audioOnly && uiState.outputEstimate.clipCount > 0 ->
                                 "Split Audio (${uiState.outputEstimate.clipCount} M4A Clips)"
                             uiState.outputEstimate.clipCount > 0 ->
-                                "Split Video (${uiState.outputEstimate.clipCount} Clips)"
+                                "Split Video (${uiState.outputEstimate.clipCount} Clips$ratioSuffix)"
                             else -> "Split Video"
                         }
                         Text(
@@ -283,12 +308,16 @@ fun MainScreen(
                     onDeleteProfile = onDeleteProfile
                 )
 
-                // 3. Splitting Modes (Social, Custom H:M:S, Parts, Max Size, Multi-Trim)
+                // 3. Splitting Modes (Social, Duration, Time Range, By Parts, Max Size, Multi-Trim)
                 SplitModePanel(
                     uiState = uiState,
                     onModeChange = onModeChange,
                     onSocialPresetChange = onSocialPresetChange,
                     onCustomDurationChange = onCustomDurationChange,
+                    onAddCustomTimeRange = onAddCustomTimeRange,
+                    onUpdateCustomTimeRange = onUpdateCustomTimeRange,
+                    onRemoveCustomTimeRange = onRemoveCustomTimeRange,
+                    onUpdateCustomRangeSubSplit = onUpdateCustomRangeSubSplit,
                     onTargetPartsChange = onTargetPartsChange,
                     onMaxFileSizeChange = onMaxFileSizeChange,
                     onScrubberChange = onScrubberChange,
@@ -298,14 +327,22 @@ fun MainScreen(
                     onToggleSegmentIncluded = onToggleSegmentIncluded
                 )
 
-                // 4. Scoped Storage Gallery / Output Destination Card
+                // 4. Video Format / Aspect Ratio (9:16 Fill, 9:16 Fit, 1:1, 16:9, Original)
+                VideoFormatSection(
+                    selectedRatio = uiState.videoAspectRatio,
+                    audioOnly = uiState.audioOnly,
+                    previewThumbnail = uiState.scrubberThumbnail,
+                    onSelectRatio = onAspectRatioChange
+                )
+
+                // 5. Scoped Storage Gallery / Output Destination Card
                 OutputDestinationCard(
                     uiState = uiState,
                     onSelectFolder = onSelectFolder,
                     onClearCustomFolder = onClearCustomFolder
                 )
 
-                // 5. Naming, Audio-Only & Live Output Summary Card
+                // 6. Naming, Audio-Only & Live Output Summary Card
                 NamingSettingsSection(
                     originalVideoName = uiState.selectedVideoName,
                     namingConfig = uiState.namingConfig,

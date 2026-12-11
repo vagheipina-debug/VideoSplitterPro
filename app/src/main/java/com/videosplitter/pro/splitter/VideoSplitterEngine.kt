@@ -22,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
@@ -107,6 +109,21 @@ class VideoSplitterEngine(private val context: Context) {
                 )
             }
 
+            // Path C: Aspect Ratio Conversion (e.g. 9:16 Vertical Fill/Fit, 1:1 Square, 16:9 Wide) via Media3 Transformer
+            if (!request.audioOnly && request.videoAspectRatio != VideoAspectRatio.ORIGINAL) {
+                return@withContext splitWithAspectRatioConversion(
+                    inputUri = inputUri,
+                    outputDirUri = outputDirUri,
+                    request = request,
+                    durationUs = durationUs,
+                    sourceSizeBytes = sourceSizeBytes,
+                    outputDisplay = outputDisplay,
+                    startTime = startTime,
+                    onProgress = onProgress,
+                    isCancelled = isCancelled
+                )
+            }
+
             extractor = MediaExtractor().apply {
                 setDataSource(context, inputUri, null)
             }
@@ -140,15 +157,20 @@ class VideoSplitterEngine(private val context: Context) {
             val buffer = ByteBuffer.allocate(BUFFER_SIZE)
             val info = MediaCodec.BufferInfo()
 
-            if (request.mode == SplitMode.MULTI_TRIM && request.manualSegments.isNotEmpty()) {
-                // Path B: Non-contiguous Multi-Trim segments with keyframe alignment
-                val segments = request.manualSegments.filter { it.endUs > it.startUs }
+            val isExplicitSegmentMode = (request.mode == SplitMode.MULTI_TRIM || request.mode == SplitMode.CUSTOM_RANGE) &&
+                request.manualSegments.isNotEmpty()
+
+            if (isExplicitSegmentMode) {
+                // Path B: Explicit Time Ranges / Multi-Trim segments with keyframe alignment
+                val segments = request.manualSegments
+                    .map { SegmentSpec(it.startUs.coerceIn(0L, durationUs), it.endUs.coerceIn(0L, durationUs)) }
+                    .filter { it.endUs > it.startUs }
                 if (segments.isEmpty()) {
                     return@withContext SplitResult(
                         success = false,
                         clipsCreated = 0,
                         outputFolderDisplay = outputDisplay,
-                        errorMessage = "No active segments selected to export."
+                        errorMessage = "No valid time segments selected to export."
                     )
                 }
 
@@ -231,13 +253,8 @@ class VideoSplitterEngine(private val context: Context) {
 
                         // Check if we passed the segment end boundary
                         if (sampleTimeUs >= segment.endUs) {
-                            if (isVideo) {
-                                // Stop cleanly before starting a new GOP or right at boundary once frames are written
-                                sawVideoDone = true
-                            }
-                            if (isAudio) {
-                                sawAudioDone = true
-                            }
+                            if (isVideo) sawVideoDone = true
+                            if (isAudio) sawAudioDone = true
                             if (sawVideoDone && sawAudioDone) break
                             extractor.advance()
                             continue
@@ -267,7 +284,6 @@ class VideoSplitterEngine(private val context: Context) {
                 }
             } else {
                 // Path A: Continuous Single-Pass Keyframe-Aligned Splitting
-                // Supports Social Presets, Custom Duration, By Parts, and Max File Size
                 val isMaxSizeMode = request.mode == SplitMode.MAX_FILE_SIZE
                 val maxBytesPerClip = if (isMaxSizeMode) {
                     (request.maxFileSizeMb.coerceAtLeast(1.0) * 1024.0 * 1024.0 * MP4_OVERHEAD_RATIO).toLong()
@@ -281,7 +297,6 @@ class VideoSplitterEngine(private val context: Context) {
                         max(1_000_000L, durationUs / parts)
                     }
                     SplitMode.MAX_FILE_SIZE -> {
-                        // Still compute an approximate estimate for progress tracking
                         val effectiveTotalBytes = if (request.audioOnly) {
                             (sourceSizeBytes * 0.15).toLong().coerceAtLeast(1L)
                         } else {
@@ -384,7 +399,6 @@ class VideoSplitterEngine(private val context: Context) {
                         seg.clipStartUs = sampleTimeUs
                     }
 
-                    // Determine whether this sample triggers a split boundary
                     val reachedTimeLimit = !isMaxSizeMode &&
                         sampleTimeUs >= currentTargetEndUs &&
                         (request.mode != SplitMode.BY_PARTS || (clipIndex + 1) < request.targetParts)
@@ -394,7 +408,6 @@ class VideoSplitterEngine(private val context: Context) {
                         waitingForSyncToSplit = true
                     }
 
-                    // Only cut on a video sync frame (or any audio sample if audio-only) so next segment starts cleanly on keyframe
                     val canCutNow = waitingForSyncToSplit && (
                         (request.audioOnly && isAudio) ||
                         (!request.audioOnly && isVideo && isSyncFrame && seg.hasWrittenSample)
@@ -445,7 +458,6 @@ class VideoSplitterEngine(private val context: Context) {
                         rawSampleFlags = sampleFlags
                     )
 
-                    // Periodic smooth percentage updates during large clips
                     val now = System.currentTimeMillis()
                     if (now - lastProgressBroadcastMs >= 250L && durationUs > 0L) {
                         lastProgressBroadcastMs = now
@@ -470,7 +482,6 @@ class VideoSplitterEngine(private val context: Context) {
                     extractor.advance()
                 }
 
-                // Finalize last open segment
                 activeSegment?.let { lastSeg ->
                     val completed = finalizeSegment(lastSeg, request.audioOnly)
                     activeSegment = null
@@ -540,6 +551,196 @@ class VideoSplitterEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Splits video into segments while converting aspect ratio (e.g. 9:16 Fill / 9:16 Fit / 1:1 / 16:9)
+     * via Jetpack Media3 Transformer, then publishes each clip immediately to Scoped Storage / SAF.
+     */
+    private suspend fun splitWithAspectRatioConversion(
+        inputUri: Uri,
+        outputDirUri: Uri?,
+        request: SplitRequest,
+        durationUs: Long,
+        sourceSizeBytes: Long,
+        outputDisplay: String,
+        startTime: Long,
+        onProgress: (SplitProgress) -> Unit,
+        isCancelled: () -> Boolean
+    ): SplitResult {
+        val segments = computeSegmentsForTranscode(request, durationUs, sourceSizeBytes)
+        if (segments.isEmpty()) {
+            return SplitResult(
+                success = false,
+                clipsCreated = 0,
+                outputFolderDisplay = outputDisplay,
+                errorMessage = "No valid segments to convert."
+            )
+        }
+
+        val exportedClips = mutableListOf<ExportedClip>()
+        val totalClips = segments.size
+        val ratioLabel = request.videoAspectRatio.shortLabel
+
+        onProgress(SplitProgress(0, 0, totalClips, "Converting to $ratioLabel..."))
+
+        for ((index, segment) in segments.withIndex()) {
+            checkCancel(isCancelled)
+
+            val fileName = request.namingConfig.generateFileName(index, audioOnly = false)
+            val tempFile = File(context.cacheDir, "vsp_transcode_${System.currentTimeMillis()}_$index.mp4")
+            var target: OutputTarget? = null
+
+            try {
+                AspectRatioTranscoder.exportSegmentToTempFile(
+                    context = context,
+                    inputUri = inputUri,
+                    startMs = segment.startUs / 1000L,
+                    endMs = segment.endUs / 1000L,
+                    aspectRatio = request.videoAspectRatio,
+                    tempOutputFile = tempFile,
+                    onSegmentProgress = { clipPct ->
+                        val overallPct = (((index * 100) + clipPct) / totalClips).coerceIn(0, 99)
+                        val elapsed = System.currentTimeMillis() - startTime
+                        val eta = if (overallPct > 2) (elapsed * (100 - overallPct)) / overallPct else 0L
+                        onProgress(
+                            SplitProgress(
+                                percent = overallPct,
+                                currentClip = index + 1,
+                                totalClips = totalClips,
+                                status = "Converting clip ${index + 1} of $totalClips ($ratioLabel)",
+                                currentFileName = fileName,
+                                estimatedRemainingMs = eta
+                            )
+                        )
+                    },
+                    isCancelled = isCancelled
+                )
+
+                checkCancel(isCancelled)
+
+                // Publish transformed MP4 into MediaStore (with IS_PENDING) or chosen SAF folder
+                target = createOutputTarget(outputDirUri, fileName, audioOnly = false)
+                    ?: return SplitResult(
+                        success = false,
+                        clipsCreated = exportedClips.size,
+                        outputUris = exportedClips.map { Uri.parse(it.uriString) },
+                        exportedClips = exportedClips,
+                        outputFolderDisplay = outputDisplay,
+                        errorMessage = "Cannot create output file: $fileName"
+                    )
+
+                copyTempFileToTarget(tempFile, target)
+
+                if (target.isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(target.uri, values, null, null)
+                } else if (target.legacyFile != null) {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(target.legacyFile.absolutePath),
+                        arrayOf("video/mp4"),
+                        null
+                    )
+                }
+
+                val finalSize = queryFileSize(target.uri).takeIf { it > 0L } ?: tempFile.length()
+                exportedClips.add(
+                    ExportedClip(
+                        uriString = target.uri.toString(),
+                        displayName = target.fileName,
+                        durationMs = ((segment.endUs - segment.startUs) / 1000L).coerceAtLeast(1000L),
+                        sizeBytes = finalSize,
+                        isAudioOnly = false
+                    )
+                )
+            } catch (e: CancellationException) {
+                target?.let { deleteTarget(it) }
+                throw e
+            } catch (e: Exception) {
+                target?.let { deleteTarget(it) }
+                throw e
+            } finally {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            }
+        }
+
+        onProgress(
+            SplitProgress(
+                percent = 100,
+                currentClip = exportedClips.size,
+                totalClips = exportedClips.size,
+                status = "Completed ($ratioLabel)",
+                currentFileName = exportedClips.last().displayName,
+                estimatedRemainingMs = 0L
+            )
+        )
+
+        return SplitResult(
+            success = true,
+            clipsCreated = exportedClips.size,
+            outputUris = exportedClips.map { Uri.parse(it.uriString) },
+            exportedClips = exportedClips,
+            outputFolderDisplay = outputDisplay,
+            totalTimeMs = System.currentTimeMillis() - startTime
+        )
+    }
+
+    private fun computeSegmentsForTranscode(
+        request: SplitRequest,
+        durationUs: Long,
+        sourceSizeBytes: Long
+    ): List<SegmentSpec> {
+        if ((request.mode == SplitMode.MULTI_TRIM || request.mode == SplitMode.CUSTOM_RANGE) &&
+            request.manualSegments.isNotEmpty()
+        ) {
+            return request.manualSegments
+                .map { SegmentSpec(it.startUs.coerceIn(0L, durationUs), it.endUs.coerceIn(0L, durationUs)) }
+                .filter { it.endUs > it.startUs }
+        }
+
+        val clipLengthUs = when (request.mode) {
+            SplitMode.BY_PARTS -> max(1_000_000L, durationUs / request.targetParts.coerceAtLeast(1))
+            SplitMode.MAX_FILE_SIZE -> {
+                val capBytes = (request.maxFileSizeMb.coerceAtLeast(1.0) * 1024.0 * 1024.0 * MP4_OVERHEAD_RATIO).toLong()
+                val estParts = ceil(sourceSizeBytes.coerceAtLeast(1L).toDouble() / capBytes.toDouble()).toInt().coerceAtLeast(1)
+                max(1_000_000L, durationUs / estParts)
+            }
+            else -> max(1_000_000L, request.clipDurationSec.coerceAtLeast(1L) * 1_000_000L)
+        }
+
+        val list = mutableListOf<SegmentSpec>()
+        var cursor = 0L
+        while (cursor < durationUs) {
+            val end = min(cursor + clipLengthUs, durationUs)
+            if (end - cursor >= 250_000L) {
+                list.add(SegmentSpec(cursor, end))
+            }
+            cursor = end
+        }
+        return list
+    }
+
+    private fun copyTempFileToTarget(sourceFile: File, target: OutputTarget) {
+        val pfd = context.contentResolver.openFileDescriptor(target.uri, "w")
+            ?: throw IllegalStateException("Unable to open output stream for ${target.fileName}")
+        pfd.use { descriptor ->
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(descriptor.fileDescriptor).use { output ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+        }
+    }
+
     private suspend fun checkCancel(isCancelled: () -> Boolean) {
         coroutineContext.ensureActive()
         if (isCancelled()) {
@@ -563,8 +764,6 @@ class VideoSplitterEngine(private val context: Context) {
         val isAudio = trackIdx == audioTrackIndex
 
         val normalizedPts = if (isVideo) {
-            // Note: B-frames can occasionally be slightly non-monotonic; MediaMuxer accepts decode-order PTS >= 0,
-            // while ensuring track start is 0.
             seg.lastVideoPtsUs = max(seg.lastVideoPtsUs, rawPts)
             rawPts
         } else {
@@ -671,7 +870,6 @@ class VideoSplitterEngine(private val context: Context) {
             try { seg.pfd.close() } catch (_: Exception) {}
         }
 
-        // Immediately clear IS_PENDING on Android 10+ so the clip appears live in Gallery
         if (seg.target.isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val values = ContentValues().apply {
@@ -720,7 +918,6 @@ class VideoSplitterEngine(private val context: Context) {
             return OutputTarget(uri = uri, fileName = fileName, isMediaStore = false)
         }
 
-        // Default: Scoped Storage MediaStore (Android 10+) with IS_PENDING = 1
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = if (audioOnly) {
                 MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -747,7 +944,6 @@ class VideoSplitterEngine(private val context: Context) {
 
             return OutputTarget(uri = uri, fileName = fileName, isMediaStore = true)
         } else {
-            // Android 8-9 fallback without requiring legacy WRITE_EXTERNAL_STORAGE
             val baseDir = context.getExternalFilesDir(
                 if (audioOnly) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
             ) ?: context.filesDir
